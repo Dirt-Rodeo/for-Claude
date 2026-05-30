@@ -640,18 +640,30 @@ function alignSelected(edge) {
   if (selectedIds.size < 2) { showToast('Select 2 or more items to align'); return; }
   pushUndo();
   const items = [...selectedIds].map(id => getImg(id)).filter(Boolean);
-  let ref;
-  if (edge === 'left')   ref = Math.min(...items.map(i => i.x));
-  if (edge === 'right')  ref = Math.max(...items.map(i => i.x + i.w));
-  if (edge === 'top')    ref = Math.min(...items.map(i => i.y));
-  if (edge === 'bottom') ref = Math.max(...items.map(i => i.y + i.h));
-  items.forEach(i => {
-    if (edge === 'left')   i.x = ref;
-    if (edge === 'right')  i.x = ref - i.w;
-    if (edge === 'top')    i.y = ref;
-    if (edge === 'bottom') i.y = ref - i.h;
-    positionEl(i);
-  });
+
+  if (edge === 'left') {
+    // Pack leftward: leftmost item anchors, each next item's left = previous item's right
+    items.sort((a, b) => a.x - b.x);
+    for (let i = 1; i < items.length; i++)
+      items[i].x = items[i-1].x + items[i-1].w;
+  } else if (edge === 'right') {
+    // Pack rightward: rightmost item anchors, each next item's right = previous item's left
+    items.sort((a, b) => (b.x + b.w) - (a.x + a.w));
+    for (let i = 1; i < items.length; i++)
+      items[i].x = items[i-1].x - items[i].w;
+  } else if (edge === 'top') {
+    // Pack upward: topmost item anchors, each next item's top = previous item's bottom
+    items.sort((a, b) => a.y - b.y);
+    for (let i = 1; i < items.length; i++)
+      items[i].y = items[i-1].y + items[i-1].h;
+  } else if (edge === 'bottom') {
+    // Pack downward: bottommost item anchors, each next item's bottom = previous item's top
+    items.sort((a, b) => (b.y + b.h) - (a.y + a.h));
+    for (let i = 1; i < items.length; i++)
+      items[i].y = items[i-1].y - items[i].h;
+  }
+
+  items.forEach(i => positionEl(i));
 }
 
 // ---- Delete ----
