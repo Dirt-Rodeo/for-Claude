@@ -162,6 +162,22 @@
   #help.visible { display: block; }
   #help b { color: #999; }
 
+  /* Export progress overlay */
+  #export-overlay {
+    position: fixed; inset: 0; z-index: 8000;
+    background: rgba(0,0,0,0.6);
+    display: none; align-items: center; justify-content: center; flex-direction: column; gap: 12px;
+  }
+  #export-overlay.active { display: flex; }
+  #export-overlay span { color: #fff; font-size: 14px; }
+  #export-progress {
+    width: 220px; height: 4px; background: #444; border-radius: 2px; overflow: hidden;
+  }
+  #export-progress-bar {
+    height: 100%; background: #4a9eff; border-radius: 2px;
+    width: 0%; transition: width 0.1s;
+  }
+
   /* Image count badge */
   #img-count {
     position: fixed; bottom: 16px; left: 16px;
@@ -218,13 +234,13 @@
     Delete
   </button>
   <div class="tb-sep"></div>
-  <button class="tb-btn" id="btn-save" title="Save board (Ctrl+S)">
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
-    Save
+  <button class="tb-btn" id="btn-save" title="Export board to file (Ctrl+S)">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+    Export
   </button>
-  <button class="tb-btn" id="btn-load" title="Load board">
+  <button class="tb-btn" id="btn-load" title="Import board from file">
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-    Load
+    Import
   </button>
   <div class="tb-sep"></div>
   <button class="tb-btn" id="btn-help" title="Help (?)">?</button>
@@ -252,6 +268,11 @@
   <div class="ctx-item danger" id="ctx-delete">Delete</div>
 </div>
 
+<div id="export-overlay">
+  <span id="export-label">Exporting…</span>
+  <div id="export-progress"><div id="export-progress-bar"></div></div>
+</div>
+
 <div id="toast"></div>
 
 <div id="help">
@@ -275,13 +296,15 @@
   <b>Misc</b><br>
   Ctrl+A — Select all<br>
   Ctrl+Z — Undo<br>
-  Ctrl+S — Save board<br>
+  Ctrl+S — Export .refboard file<br>
+  Import button — Open .refboard file<br>
   Right-click — Context menu
 </div>
 
 <div id="img-count"></div>
 
 <input type="file" id="file-input" multiple accept="image/*,video/mp4,video/webm,video/ogg,video/quicktime" style="display:none">
+<input type="file" id="board-input" accept=".refboard" style="display:none">
 
 <script>
 const container = document.getElementById('canvas-container');
@@ -746,50 +769,107 @@ function sendBackward(id) {
   if (below.length) { const tmp = img.zIndex; img.zIndex = below[0].zIndex; below[0].zIndex = tmp; positionEl(img); positionEl(below[0]); }
 }
 
-// ---- Save / Load ----
-function saveBoard() {
-  const state = {
-    pan, zoom,
-    images: images.map(img => ({
-      id: img.id, x: img.x, y: img.y, w: img.w, h: img.h,
-      rot: img.rot, flipH: img.flipH, flipV: img.flipV, zIndex: img.zIndex, src: img.src
-    }))
-  };
-  const videoCount = state.images.filter(i => isVideoType(i.type)).length;
+// ---- Export / Import (.refboard files) ----
+
+async function srcToDataURL(src) {
+  // Already a data URL (images/GIFs from FileReader)
+  if (src.startsWith('data:')) return src;
+  // Blob URL (videos from createObjectURL) — fetch and convert
+  const resp = await fetch(src);
+  const blob = await resp.blob();
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = reject;
+    r.readAsDataURL(blob);
+  });
+}
+
+async function exportBoard() {
+  if (!images.length) { showToast('Nothing to export'); return; }
+  const overlay = document.getElementById('export-overlay');
+  const label = document.getElementById('export-label');
+  const bar = document.getElementById('export-progress-bar');
+  overlay.classList.add('active');
+
   try {
-    localStorage.setItem('refboard_state', JSON.stringify(state));
-    showToast(videoCount ? `Board saved (${videoCount} video${videoCount>1?'s':''} won't reload — re-drop them next session)` : 'Board saved', 3500);
+    const items = [];
+    for (let i = 0; i < images.length; i++) {
+      const img = images[i];
+      label.textContent = `Exporting ${i + 1} / ${images.length}…`;
+      bar.style.width = ((i / images.length) * 100) + '%';
+      const src = await srcToDataURL(img.src);
+      items.push({ id: img.id, x: img.x, y: img.y, w: img.w, h: img.h,
+        rot: img.rot, flipH: img.flipH, flipV: img.flipV, zIndex: img.zIndex,
+        type: img.type, src });
+    }
+    bar.style.width = '100%';
+    label.textContent = 'Saving file…';
+
+    const state = { version: 1, pan, zoom, items };
+    const json = JSON.stringify(state);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const date = new Date().toISOString().slice(0,10);
+    a.download = `board-${date}.refboard`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Board exported');
   } catch(e) {
-    showToast('Save failed (storage full?)');
+    showToast('Export failed: ' + e.message);
+  } finally {
+    overlay.classList.remove('active');
+    bar.style.width = '0%';
   }
 }
 
-function loadBoard() {
-  const raw = localStorage.getItem('refboard_state');
-  if (!raw) { showToast('No saved board found'); return; }
-  const state = JSON.parse(raw);
-  images.forEach(img => img.el.remove());
-  images = [];
-  deselectAll();
-  nextZ = 1;
-  pan = state.pan;
-  zoom = state.zoom;
-  for (const s of state.images) {
-    if (isVideoType(s.type)) continue; // object URLs don't persist; skip videos on load
-    const el = buildItemEl(s.src, s.type);
-    el.dataset.id = s.id;
-    container.appendChild(el);
-    const img = { ...s, el };
-    if (img.id >= nextId) nextId = img.id + 1;
-    if (img.zIndex >= nextZ) nextZ = img.zIndex + 1;
-    images.push(img);
-    positionEl(img);
-    bindImageEvents(img);
-  }
-  applyTransform();
-  updateZoomDisplay();
-  updateCount();
-  showToast('Board loaded');
+function importBoard(file) {
+  const reader = new FileReader();
+  reader.onload = e => {
+    try {
+      const state = JSON.parse(e.target.result);
+      if (!state.version || !state.items) throw new Error('Invalid .refboard file');
+      images.forEach(img => img.el.remove());
+      images = [];
+      deselectAll();
+      nextId = 1;
+      nextZ = 1;
+      pan = state.pan || { x: 0, y: 0 };
+      zoom = state.zoom || 1;
+      for (const s of state.items) {
+        const el = buildItemEl(s.src, s.type);
+        el.dataset.id = s.id;
+        container.appendChild(el);
+        const img = { ...s, el };
+        if (img.id >= nextId) nextId = img.id + 1;
+        if (img.zIndex >= nextZ) nextZ = img.zIndex + 1;
+        images.push(img);
+        positionEl(img);
+        bindImageEvents(img);
+      }
+      applyTransform();
+      updateZoomDisplay();
+      updateCount();
+      showToast(`Board imported — ${images.length} item${images.length !== 1 ? 's' : ''}`);
+    } catch(err) {
+      showToast('Import failed: ' + err.message);
+    }
+  };
+  reader.readAsText(file);
+}
+
+// Keep localStorage as a quick auto-backup (Ctrl+S still triggers export)
+function autoSaveLocal() {
+  try {
+    const state = { pan, zoom, images: images.map(img => ({
+      id: img.id, x: img.x, y: img.y, w: img.w, h: img.h,
+      rot: img.rot, flipH: img.flipH, flipV: img.flipV, zIndex: img.zIndex,
+      type: img.type, src: img.src.startsWith('data:') ? img.src : null
+    }))};
+    localStorage.setItem('refboard_autosave', JSON.stringify(state));
+  } catch(e) { /* storage full — ignore */ }
 }
 
 // ---- Global mouse events ----
@@ -949,7 +1029,7 @@ document.addEventListener('keydown', e => {
   if (e.ctrlKey || e.metaKey) {
     if (e.key === 'a') { e.preventDefault(); selectAll(); }
     if (e.key === 'z') { e.preventDefault(); undo(); }
-    if (e.key === 's') { e.preventDefault(); saveBoard(); }
+    if (e.key === 's') { e.preventDefault(); exportBoard(); }
   }
 
   // Alt+Arrow to align selected
@@ -1067,8 +1147,13 @@ document.getElementById('btn-align-top').addEventListener('click', () => alignSe
 document.getElementById('btn-align-bottom').addEventListener('click', () => alignSelected('bottom'));
 document.getElementById('btn-clear-sel').addEventListener('click', deselectAll);
 document.getElementById('btn-delete-sel').addEventListener('click', deleteSelected);
-document.getElementById('btn-save').addEventListener('click', saveBoard);
-document.getElementById('btn-load').addEventListener('click', loadBoard);
+document.getElementById('btn-save').addEventListener('click', exportBoard);
+document.getElementById('btn-load').addEventListener('click', () => document.getElementById('board-input').click());
+
+document.getElementById('board-input').addEventListener('change', e => {
+  if (e.target.files[0]) importBoard(e.target.files[0]);
+  e.target.value = '';
+});
 document.getElementById('btn-help').addEventListener('click', () => help.classList.toggle('visible'));
 
 // ---- File input ----
@@ -1125,10 +1210,30 @@ document.addEventListener('paste', e => {
 updateZoomDisplay();
 updateGrid();
 
-// Auto-load on start if saved state exists
-if (localStorage.getItem('refboard_state')) {
-  loadBoard();
+// Restore autosave on start (images/GIFs only — videos need re-dropping)
+const _as = localStorage.getItem('refboard_autosave');
+if (_as) {
+  try {
+    const state = JSON.parse(_as);
+    pan = state.pan || pan; zoom = state.zoom || zoom;
+    for (const s of (state.images || [])) {
+      if (!s.src) continue; // video — skip
+      const el = buildItemEl(s.src, s.type);
+      el.dataset.id = s.id;
+      container.appendChild(el);
+      const img = { ...s, el };
+      if (img.id >= nextId) nextId = img.id + 1;
+      if (img.zIndex >= nextZ) nextZ = img.zIndex + 1;
+      images.push(img);
+      positionEl(img);
+      bindImageEvents(img);
+    }
+    applyTransform(); updateZoomDisplay(); updateCount();
+  } catch(e) { /* corrupt autosave — ignore */ }
 }
+
+// Periodically autosave to localStorage
+setInterval(autoSaveLocal, 30000);
 </script>
 </body>
 </html>
