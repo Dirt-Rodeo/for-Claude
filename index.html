@@ -33,10 +33,17 @@
   .ref-image.selected { outline: 2px solid #4a9eff; }
   .ref-image.hovered { outline: 2px solid rgba(74,158,255,0.5); }
 
-  .ref-image img {
+  .ref-image img, .ref-image video {
     display: block; width: 100%; height: 100%;
     object-fit: fill; pointer-events: none;
     -webkit-user-drag: none;
+  }
+
+  .ref-image .video-badge {
+    position: absolute; top: 4px; left: 4px;
+    background: rgba(0,0,0,0.6); color: #fff;
+    font-size: 10px; padding: 2px 5px; border-radius: 3px;
+    pointer-events: none; z-index: 5; letter-spacing: 0.5px;
   }
 
   .resize-handle {
@@ -169,7 +176,7 @@
   <div id="sel-box"></div>
 </div>
 
-<div id="drop-overlay"><span>Drop images here</span></div>
+<div id="drop-overlay"><span>Drop images, GIFs or videos here</span></div>
 
 <div id="toolbar">
   <button class="tb-btn" id="btn-add" title="Add images (A)">
@@ -221,12 +228,11 @@
   <div class="ctx-item" id="ctx-reset-rot">Reset Rotation</div>
   <div class="ctx-separator"></div>
   <div class="ctx-item" id="ctx-copy">Copy Image</div>
+  <div class="ctx-item" id="ctx-mute">Mute / Unmute</div>
   <div class="ctx-item" id="ctx-duplicate">Duplicate</div>
   <div class="ctx-separator"></div>
   <div class="ctx-item danger" id="ctx-delete">Delete</div>
 </div>
-
-<div id="drop-overlay"><span>Drop images here</span></div>
 
 <div id="toast"></div>
 
@@ -236,8 +242,8 @@
   Scroll — Zoom<br>
   F — Fit all to view<br>
   0 — Reset zoom<br><br>
-  <b>Images</b><br>
-  Drag file / Paste — Add image<br>
+  <b>Images / Video / GIF</b><br>
+  Drag file / Paste — Add image, GIF, video<br>
   Click — Select<br>
   Shift+click — Multi-select<br>
   Drag corner handle — Resize<br>
@@ -252,7 +258,7 @@
 
 <div id="img-count"></div>
 
-<input type="file" id="file-input" multiple accept="image/*" style="display:none">
+<input type="file" id="file-input" multiple accept="image/*,video/mp4,video/webm,video/ogg,video/quicktime" style="display:none">
 
 <script>
 const container = document.getElementById('canvas-container');
@@ -346,11 +352,45 @@ function screenToWorld(sx, sy) {
 }
 
 function updateCount() {
-  imgCount.textContent = images.length ? `${images.length} image${images.length > 1 ? 's' : ''}` : '';
+  imgCount.textContent = images.length ? `${images.length} item${images.length > 1 ? 's' : ''}` : '';
 }
 
-// ---- Image creation ----
-function addImageFromSrc(src, wx, wy, naturalW, naturalH) {
+// ---- Item creation ----
+function isVideoType(type) {
+  return type && type.startsWith('video/');
+}
+
+function buildItemEl(src, type) {
+  const el = document.createElement('div');
+  el.className = 'ref-image';
+  if (isVideoType(type)) {
+    const vid = document.createElement('video');
+    vid.src = src;
+    vid.autoplay = true; vid.loop = true; vid.muted = true; vid.playsInline = true;
+    vid.draggable = false;
+    el.appendChild(vid);
+    const badge = document.createElement('div');
+    badge.className = 'video-badge';
+    badge.textContent = 'VIDEO';
+    el.appendChild(badge);
+  } else {
+    const img = document.createElement('img');
+    img.src = src; img.draggable = false;
+    el.appendChild(img);
+  }
+  ['nw','n','ne','e','se','s','sw','w'].forEach(dir => {
+    const h = document.createElement('div');
+    h.className = `resize-handle ${dir}`;
+    h.dataset.dir = dir;
+    el.appendChild(h);
+  });
+  const rh = document.createElement('div');
+  rh.className = 'rotate-handle';
+  el.appendChild(rh);
+  return el;
+}
+
+function addItemFromSrc(src, type, wx, wy, naturalW, naturalH) {
   pushUndo();
   const maxW = 400;
   const scale = naturalW > maxW ? maxW / naturalW : 1;
@@ -360,44 +400,52 @@ function addImageFromSrc(src, wx, wy, naturalW, naturalH) {
   const id = uid();
   const zIdx = nextZ++;
 
-  const el = document.createElement('div');
-  el.className = 'ref-image';
+  const el = buildItemEl(src, type);
   el.dataset.id = id;
-  el.innerHTML = `<img src="${src}" draggable="false">`;
-
-  // Add resize handles
-  ['nw','n','ne','e','se','s','sw','w'].forEach(dir => {
-    const h = document.createElement('div');
-    h.className = `resize-handle ${dir}`;
-    h.dataset.dir = dir;
-    el.appendChild(h);
-  });
-
-  // Rotate handle
-  const rh = document.createElement('div');
-  rh.className = 'rotate-handle';
-  el.appendChild(rh);
-
   container.appendChild(el);
 
-  const img = { id, el, x: wx - w/2, y: wy - h/2, w, h, rot: 0, flipH: false, flipV: false, zIndex: zIdx, src };
-  images.push(img);
-  positionEl(img);
-  bindImageEvents(img);
+  const item = { id, el, x: wx - w/2, y: wy - h/2, w, h, rot: 0, flipH: false, flipV: false, zIndex: zIdx, src, type: type || 'image/png' };
+  images.push(item);
+  positionEl(item);
+  bindImageEvents(item);
   updateCount();
-  return img;
+  return item;
+}
+
+// Keep old name as alias for image-only callers
+function addImageFromSrc(src, wx, wy, naturalW, naturalH) {
+  return addItemFromSrc(src, 'image/png', wx, wy, naturalW, naturalH);
 }
 
 function loadImageSrc(src, wx, wy) {
   const image = new Image();
-  image.onload = () => addImageFromSrc(src, wx, wy, image.naturalWidth, image.naturalHeight);
+  image.onload = () => addItemFromSrc(src, 'image/png', wx, wy, image.naturalWidth, image.naturalHeight);
   image.src = src;
 }
 
 function addFromFile(file, wx, wy) {
-  const reader = new FileReader();
-  reader.onload = e => loadImageSrc(e.target.result, wx, wy);
-  reader.readAsDataURL(file);
+  if (isVideoType(file.type)) {
+    // Use object URL for video to avoid loading huge base64 into memory
+    const url = URL.createObjectURL(file);
+    const vid = document.createElement('video');
+    vid.preload = 'metadata';
+    vid.onloadedmetadata = () => {
+      const vw = vid.videoWidth || 640;
+      const vh = vid.videoHeight || 360;
+      addItemFromSrc(url, file.type, wx, wy, vw, vh);
+    };
+    vid.onerror = () => showToast('Could not load video');
+    vid.src = url;
+  } else {
+    const reader = new FileReader();
+    reader.onload = e => {
+      const src = e.target.result;
+      const image = new Image();
+      image.onload = () => addItemFromSrc(src, file.type, wx, wy, image.naturalWidth, image.naturalHeight);
+      image.src = src;
+    };
+    reader.readAsDataURL(file);
+  }
 }
 
 // ---- Selection ----
@@ -440,19 +488,8 @@ function undo() {
   deselectAll();
   nextZ = 1;
   for (const s of state) {
-    const el = document.createElement('div');
-    el.className = 'ref-image';
+    const el = buildItemEl(s.src, s.type);
     el.dataset.id = s.id;
-    el.innerHTML = `<img src="${s.src}" draggable="false">`;
-    ['nw','n','ne','e','se','s','sw','w'].forEach(dir => {
-      const h = document.createElement('div');
-      h.className = `resize-handle ${dir}`;
-      h.dataset.dir = dir;
-      el.appendChild(h);
-    });
-    const rh = document.createElement('div');
-    rh.className = 'rotate-handle';
-    el.appendChild(rh);
     container.appendChild(el);
     const img = { ...s, el };
     images.push(img);
@@ -605,11 +642,19 @@ function showCtxMenu(x, y, imageMenu = false) {
   const hasTarget = ctxTargetId !== null;
   const targetVisible = [
     'ctx-bring-front','ctx-send-back','ctx-bring-fwd','ctx-send-bwd',
-    'ctx-flip-h','ctx-flip-v','ctx-reset-rot','ctx-copy','ctx-duplicate','ctx-delete'
+    'ctx-flip-h','ctx-flip-v','ctx-reset-rot','ctx-copy','ctx-mute','ctx-duplicate','ctx-delete'
   ];
   targetVisible.forEach(id => {
     document.getElementById(id).style.display = hasTarget ? '' : 'none';
   });
+  if (hasTarget) {
+    const item = getImg(ctxTargetId);
+    const isVid = item && isVideoType(item.type);
+    document.getElementById('ctx-copy').style.display = isVid ? 'none' : '';
+    document.getElementById('ctx-mute').style.display = isVid ? '' : 'none';
+    const vid = isVid && item.el.querySelector('video');
+    if (vid) document.getElementById('ctx-mute').textContent = vid.muted ? 'Unmute' : 'Mute';
+  }
   ctxMenu.style.left = x + 'px';
   ctxMenu.style.top = y + 'px';
   ctxMenu.classList.add('visible');
@@ -660,9 +705,10 @@ function saveBoard() {
       rot: img.rot, flipH: img.flipH, flipV: img.flipV, zIndex: img.zIndex, src: img.src
     }))
   };
+  const videoCount = state.images.filter(i => isVideoType(i.type)).length;
   try {
     localStorage.setItem('refboard_state', JSON.stringify(state));
-    showToast('Board saved');
+    showToast(videoCount ? `Board saved (${videoCount} video${videoCount>1?'s':''} won't reload — re-drop them next session)` : 'Board saved', 3500);
   } catch(e) {
     showToast('Save failed (storage full?)');
   }
@@ -679,19 +725,9 @@ function loadBoard() {
   pan = state.pan;
   zoom = state.zoom;
   for (const s of state.images) {
-    const el = document.createElement('div');
-    el.className = 'ref-image';
+    if (isVideoType(s.type)) continue; // object URLs don't persist; skip videos on load
+    const el = buildItemEl(s.src, s.type);
     el.dataset.id = s.id;
-    el.innerHTML = `<img src="${s.src}" draggable="false">`;
-    ['nw','n','ne','e','se','s','sw','w'].forEach(dir => {
-      const h = document.createElement('div');
-      h.className = `resize-handle ${dir}`;
-      h.dataset.dir = dir;
-      el.appendChild(h);
-    });
-    const rh = document.createElement('div');
-    rh.className = 'rotate-handle';
-    el.appendChild(rh);
     container.appendChild(el);
     const img = { ...s, el };
     if (img.id >= nextId) nextId = img.id + 1;
@@ -926,17 +962,29 @@ document.getElementById('ctx-copy').addEventListener('click', async () => {
   } catch(e) { showToast('Copy failed'); }
   hideCtxMenu();
 });
+document.getElementById('ctx-mute').addEventListener('click', () => {
+  const item = getImg(ctxTargetId); if (!item) return;
+  const vid = item.el.querySelector('video');
+  if (vid) { vid.muted = !vid.muted; showToast(vid.muted ? 'Muted' : 'Unmuted'); }
+  hideCtxMenu();
+});
+
 document.getElementById('ctx-duplicate').addEventListener('click', () => {
-  const img = getImg(ctxTargetId); if (!img) return;
+  const item = getImg(ctxTargetId); if (!item) return;
   pushUndo();
-  const image = new Image();
-  image.onload = () => {
-    const dup = addImageFromSrc(img.src, img.x + img.w/2 + 20, img.y + img.h/2 + 20, image.naturalWidth, image.naturalHeight);
-    dup.w = img.w; dup.h = img.h; dup.rot = img.rot;
-    positionEl(dup);
-    selectImage(dup.id);
-  };
-  image.src = img.src;
+  if (isVideoType(item.type)) {
+    const dup = addItemFromSrc(item.src, item.type, item.x + item.w/2 + 20, item.y + item.h/2 + 20, item.w, item.h);
+    dup.w = item.w; dup.h = item.h; dup.rot = item.rot;
+    positionEl(dup); selectImage(dup.id);
+  } else {
+    const image = new Image();
+    image.onload = () => {
+      const dup = addItemFromSrc(item.src, item.type, item.x + item.w/2 + 20, item.y + item.h/2 + 20, image.naturalWidth, image.naturalHeight);
+      dup.w = item.w; dup.h = item.h; dup.rot = item.rot;
+      positionEl(dup); selectImage(dup.id);
+    };
+    image.src = item.src;
+  }
   hideCtxMenu();
 });
 document.getElementById('ctx-delete').addEventListener('click', () => {
@@ -962,7 +1010,7 @@ fileInput.addEventListener('change', e => {
   const w = screenToWorld(cx, cy);
   let offset = 0;
   for (const file of e.target.files) {
-    if (file.type.startsWith('image/')) {
+    if (file.type.startsWith('image/') || isVideoType(file.type)) {
       addFromFile(file, w.x + offset, w.y + offset);
       offset += 20;
     }
@@ -979,7 +1027,7 @@ document.addEventListener('drop', e => {
   const w = screenToWorld(e.clientX, e.clientY);
   let offset = 0;
   for (const file of e.dataTransfer.files) {
-    if (file.type.startsWith('image/')) {
+    if (file.type.startsWith('image/') || isVideoType(file.type)) {
       addFromFile(file, w.x + offset, w.y + offset);
       offset += 20;
     }
