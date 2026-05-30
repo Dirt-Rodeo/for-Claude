@@ -297,14 +297,14 @@
   Ctrl+A — Select all<br>
   Ctrl+Z — Undo<br>
   Ctrl+S — Export .refboard file<br>
-  Import button — Open .refboard file<br>
+  Import button — Open .refboard or .pur file<br>
   Right-click — Context menu
 </div>
 
 <div id="img-count"></div>
 
 <input type="file" id="file-input" multiple accept="image/*,video/mp4,video/webm,video/ogg,video/quicktime" style="display:none">
-<input type="file" id="board-input" accept=".refboard" style="display:none">
+<input type="file" id="board-input" accept=".refboard,.pur" style="display:none">
 
 <script>
 const container = document.getElementById('canvas-container');
@@ -884,6 +884,214 @@ function autoSaveLocal() {
   } catch(e) { /* storage full — ignore */ }
 }
 
+// ---- Add item at exact coordinates (used by PureRef importer) ----
+function addItemDirect(src, type, x, y, w, h, rot, zVal) {
+  const id = uid();
+  const zIdx = (zVal !== undefined && zVal !== null) ? Math.round(zVal) : nextZ++;
+  if (zIdx >= nextZ) nextZ = zIdx + 1;
+  const el = buildItemEl(src, type);
+  el.dataset.id = id;
+  container.appendChild(el);
+  const item = { id, el, x, y, w, h, rot, flipH: false, flipV: false, zIndex: zIdx, src, type: type || 'image/png' };
+  images.push(item);
+  positionEl(item);
+  bindImageEvents(item);
+  return item;
+}
+
+// ---- PureRef .pur importer ----
+async function importPureRef(file) {
+  showToast('Reading .pur file…', 30000);
+  try {
+    const buffer = await file.arrayBuffer();
+    const bytes  = new Uint8Array(buffer);
+    const dv     = new DataView(buffer);
+
+    const f64  = p => dv.getFloat64(p, false);
+    const u32  = p => dv.getUint32(p, false);
+    const i32  = p => dv.getInt32(p, false);
+    const u64  = p => Number(dv.getBigUint64(p, false));
+
+    // ── Phase 1: header ────────────────────────────────────────────────
+    // canvas: 4×f64 at 112; zoom: f64 at 144; view: 2×i32 at 216/220
+    let pos = 224;
+
+    // ── Helpers ────────────────────────────────────────────────────────
+    const PNG_HEAD = [137, 80, 78, 71, 13, 10, 26, 10];
+    const PNG_IEND = [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+    const ITEM_IMG = 34, ITEM_TXT = 32;
+
+    function findSeq(needle, from) {
+      outer: for (let i = from; i <= bytes.length - needle.length; i++) {
+        for (let j = 0; j < needle.length; j++) if (bytes[i+j] !== needle[j]) continue outer;
+        return i;
+      }
+      return -1;
+    }
+
+    function isItemAt(p) {
+      if (p + 12 > bytes.length) return false;
+      const t = u32(p + 8);
+      return t === ITEM_IMG || t === ITEM_TXT;
+    }
+
+    function readStr(p) {
+      const len = u32(p);
+      const raw = bytes.slice(p + 4, p + 4 + len);
+      return { val: new TextDecoder('utf-16-be').decode(raw), end: p + 4 + len };
+    }
+
+    function readMatrix(p) {
+      // 4 doubles laid out at [0], [8], [24], [32] within a 48-byte block
+      // (bytes 16-24 and 40-48 are skipped — third column of 3×3 Qt transform)
+      return [f64(p), f64(p+8), f64(p+24), f64(p+32)];
+    }
+
+    // ── Phase 2: extract embedded PNGs ─────────────────────────────────
+    // Structure after header: [PNG blob][PNG blob]...[4-byte dup refs]...[items]
+    // A 4-byte dup ref appears when a PNG is NOT at the current position (gap ≥ 4).
+    const purImages = []; // { data: Uint8Array, startAddr, endAddr, transforms:[] }
+    const dupRefs   = []; // { value: uint32, startAddr, transforms:[] }
+
+    while (pos < bytes.length && !isItemAt(pos)) {
+      const pngPos = findSeq(PNG_HEAD, pos);
+      if (pngPos === -1) { pos += 4; continue; }
+
+      if (pngPos - pos >= 4) {
+        // 4-byte duplicate reference before the next PNG
+        dupRefs.push({ value: u32(pos), startAddr: pos, transforms: [] });
+        pos += 4;
+      } else {
+        // PNG is right here
+        pos = pngPos;
+        const iendPos = findSeq(PNG_IEND, pos);
+        if (iendPos === -1) { pos += 8; continue; }
+        const pngEnd = iendPos + PNG_IEND.length;
+        purImages.push({ data: bytes.slice(pos, pngEnd), startAddr: pos, endAddr: pngEnd, transforms: [] });
+        pos = pngEnd;
+      }
+    }
+    // Consume any straggler bytes before items
+    while (pos < bytes.length && !isItemAt(pos)) pos += 4;
+
+    // ── Phase 3: parse image items ──────────────────────────────────────
+    const imageItems = []; // { id, matrix, x, y, zLayer }
+
+    while (pos < bytes.length && isItemAt(pos)) {
+      const itemType = u32(pos + 8);
+      const itemEnd  = u64(pos);            // absolute file offset of item end
+
+      if (itemType === ITEM_IMG) {
+        try {
+          // Skip 46-byte item header (8 transform_end + 4 type + 34 extra)
+          let q = pos + 46;
+
+          // Optional brute-force flag
+          let brute = false;
+          if (q + 4 <= bytes.length && u32(q) === 0) { brute = true; q += 4; }
+
+          // Optional source string
+          if (q + 4 <= bytes.length) {
+            if (i32(q) === -1) q += 4;
+            else { const s = readStr(q); q = s.end; }
+          }
+
+          // Optional name string (only when not brute-force loaded)
+          if (!brute && q + 4 <= bytes.length) {
+            if (i32(q) === -1) q += 4;
+            else { const s = readStr(q); q = s.end; }
+          }
+
+          q += 8;                          // 8 unknown bytes
+          const matrix = readMatrix(q); q += 48;
+          const x      = f64(q);        q += 8;
+          const y      = f64(q);        q += 8;
+          q += 8;                          // 8 unknown bytes
+          const id     = u32(q);        q += 4;
+          const zLayer = f64(q);
+
+          imageItems.push({ id, matrix, x, y, zLayer });
+        } catch (e) { /* skip malformed item */ }
+      }
+
+      // Advance using the stored absolute end offset
+      if (itemEnd > pos && itemEnd <= bytes.length) pos = itemEnd;
+      else break;
+    }
+
+    // ── Phase 4: folder string ──────────────────────────────────────────
+    if (pos + 4 <= bytes.length) {
+      try { const s = readStr(pos); pos = s.end; } catch(e) {}
+    }
+
+    // ── Phase 5: image↔item address map (20 bytes each) ────────────────
+    // Records: 4-byte itemId + 8-byte imageStartAddr + 8-byte imageEndAddr
+    const allImgs = [...purImages, ...dupRefs.map(d => ({
+      startAddr: d.startAddr, transforms: d.transforms
+    }))];
+
+    for (let i = 0; i < imageItems.length && pos + 20 <= bytes.length; i++) {
+      const refId       = u32(pos);
+      const imgStartAddr = u64(pos + 4);
+      pos += 20;
+
+      const item = imageItems.find(it => it.id === refId);
+      if (!item) continue;
+      const img = allImgs.find(im => im.startAddr === imgStartAddr);
+      if (img) img.transforms.push(item);
+    }
+
+    // Resolve duplicate refs: dup.value == transforms[0].id of the original
+    for (const dup of dupRefs) {
+      if (!dup.transforms.length) continue;
+      const orig = purImages.find(im => im.transforms.length && im.transforms[0].id === dup.value);
+      if (orig) orig.transforms.push(...dup.transforms);
+    }
+
+    // ── Phase 6: render onto the board ─────────────────────────────────
+    const toPlace = purImages.filter(im => im.data && im.transforms.length);
+    if (!toPlace.length) { showToast('No images found in .pur file'); return; }
+
+    images.forEach(img => img.el.remove());
+    images = []; deselectAll(); nextId = 1; nextZ = 1;
+
+    let count = 0;
+    for (const purImg of toPlace) {
+      const blob    = new Blob([purImg.data], { type: 'image/png' });
+      const blobUrl = URL.createObjectURL(blob);
+
+      for (const t of purImg.transforms) {
+        const [m11, m12, m21, m22] = t.matrix;
+        const scaleX = Math.sqrt(m11*m11 + m12*m12) || 1;
+        const scaleY = Math.sqrt(m21*m21 + m22*m22) || 1;
+        const rotDeg = Math.atan2(m12, m11) * 180 / Math.PI;
+
+        await new Promise(resolve => {
+          const img = new Image();
+          img.onload = () => {
+            const w = img.naturalWidth  * scaleX;
+            const h = img.naturalHeight * scaleY;
+            // PureRef stores x,y as the centre of the image
+            addItemDirect(blobUrl, 'image/png', t.x - w/2, t.y - h/2, w, h, rotDeg, t.zLayer);
+            count++;
+            resolve();
+          };
+          img.onerror = resolve;
+          img.src = blobUrl;
+        });
+      }
+    }
+
+    fitToView();
+    updateCount();
+    showToast(`Imported ${count} image${count !== 1 ? 's' : ''} from PureRef`);
+
+  } catch (err) {
+    console.error(err);
+    showToast('Failed to read .pur file: ' + err.message);
+  }
+}
+
 // ---- Global mouse events ----
 container.addEventListener('mousedown', e => {
   if (e.button === 1 || (e.button === 0 && isSpaceDown)) {
@@ -1163,7 +1371,11 @@ document.getElementById('btn-save').addEventListener('click', exportBoard);
 document.getElementById('btn-load').addEventListener('click', () => document.getElementById('board-input').click());
 
 document.getElementById('board-input').addEventListener('change', e => {
-  if (e.target.files[0]) importBoard(e.target.files[0]);
+  const f = e.target.files[0];
+  if (f) {
+    if (f.name.toLowerCase().endsWith('.pur')) importPureRef(f);
+    else importBoard(f);
+  }
   e.target.value = '';
 });
 document.getElementById('btn-help').addEventListener('click', () => help.classList.toggle('visible'));
